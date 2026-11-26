@@ -181,10 +181,9 @@ void redirect_in_child(char*** rows, int out_flags) {
 int exec_pip(char*** commands, int first_size) {
 
 	int prev_read = -1;
-
 	int started = 0;
-
 	pid_t pids[first_size];
+	int execution_failed = 0; // Add this
 
 	char*** rows[first_size];
 	int flags[first_size];
@@ -220,7 +219,14 @@ int exec_pip(char*** commands, int first_size) {
 		int fd[2];
 
 		if (!last && pipe(fd) != 0) {
-			perror("dish");
+			perror("pipe");
+			execution_failed = 1;
+
+			if (prev_read != -1) {
+				close(prev_read);
+				prev_read = -1;
+			}
+
 			break;
 		}
 
@@ -228,11 +234,20 @@ int exec_pip(char*** commands, int first_size) {
 
 		if (pid == 0) {
 			if (prev_read != -1) {
-				dup2(prev_read, STDIN_FILENO);
+				if (dup2(prev_read, STDIN_FILENO) == -1) {
+					execution_failed = 1;
+					perror("dup2");
+					_exit(EXIT_FAILURE);
+				}
 				close(prev_read);
 			}
 			if (!last) {
-				dup2(fd[1], STDOUT_FILENO);
+
+				if (dup2(fd[1], STDOUT_FILENO) == -1) {
+					execution_failed = 1;
+					perror("dup2");
+					_exit(EXIT_FAILURE);
+				}
 				close(fd[0]);
 				close(fd[1]);
 			}
@@ -242,6 +257,19 @@ int exec_pip(char*** commands, int first_size) {
 			execvp(rows[i][0][0], rows[i][0]);
 			perror("dish");
 			exit(EXIT_FAILURE);
+
+		} else if (pid < 0) {
+			execution_failed = 1;
+			perror("dish");
+			if (prev_read != -1) {
+				close(prev_read);
+				prev_read = -1;
+			}
+			if (!last) {
+				close(fd[0]);
+				close(fd[1]);
+			}
+			break;
 		}
 
 		pids[started++] = pid;
@@ -253,6 +281,14 @@ int exec_pip(char*** commands, int first_size) {
 			prev_read = fd[0];
 		}
 	}
+
+	// Terminate children if pipeline construction failed
+	if (execution_failed) {
+		for (int i = 0; i < started; i++) {
+			kill(pids[i], SIGKILL);
+		}
+	}
+
 	for (int i = 0; i < started; i++) {
 		while (waitpid(pids[i], NULL, 0) == -1 && errno == EINTR)
 			;
@@ -265,7 +301,7 @@ int exec_pip(char*** commands, int first_size) {
 		free(rows[i]); // the array holding the three row pointers
 	}
 
-	return 0;
+	return execution_failed;
 }
 
 char** parse(char* input, int* size) {
